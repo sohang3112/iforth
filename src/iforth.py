@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable, Literal, override
@@ -17,6 +18,7 @@ __version__ = importlib_metadata.version("forth_kernel")
 logger = logging.getLogger('forth_kernel')
 logger.setLevel(logging.INFO)
 log_file_path = Path.home() / '.jupyter' / 'forth_kernel.log'
+log_file_path.parent.mkdir(parents=True, exist_ok=True)
 logger.addHandler(logging.FileHandler(log_file_path))
 
 def gforth_path() -> str:
@@ -66,29 +68,43 @@ class GForth:
     >>> asyncio.get_event_loop().run_until_complete(test())
     .s <2> 3 0  ok
     """
-    executable_path = gforth_path()
+    executable_path: str | None = None
     output_timeout = 0.3   # seconds, only for startup and interrupt
     poll_interval = 0.3    # how often to glance at stderr while waiting
     error_timeout = 0.05   # how long to wait for error text once suspected
     chunk_size = 64        # max output characters to print in one go
 
-    def __init__(self):
+    def __init__(self, executable_path: str | None = None):
         self._process = None
+        self._executable_path = executable_path
+        self._atexit_registered = False
+
+    def _resolve_executable(self) -> str:
+        return self._executable_path or self.executable_path or gforth_path()
 
     def initialized(self) -> bool:
         return self._process is not None
-    
+
+    async def _spawn_process(self):
+        kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if os.name == 'nt':
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        return await asyncio.create_subprocess_exec(self._resolve_executable(), **kwargs)
+
     async def start(self) -> None:
         """Start GForth process."""
-        if self._process is None:
-            self._process = await asyncio.create_subprocess_exec(
-                self.executable_path,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            atexit.register(self._process.terminate)
-            self.banner = ''.join([chunk.decode() async for chunk in read_chunks(self._process.stdout, self.chunk_size, timeout=self.output_timeout)])
+        if self._process is None or self._process.returncode is not None:
+            self._process = await self._spawn_process()
+            if not self._atexit_registered:
+                atexit.register(self.terminate)
+                self._atexit_registered = True
+            self.banner = ''.join([chunk.decode(errors='replace') async for chunk in read_chunks(self._process.stdout, self.chunk_size, timeout=self.output_timeout)])
             self.version = self.banner.partition(",")[0]
             logger.info("GForth version: %s", self.version)
 
@@ -99,10 +115,30 @@ class GForth:
         """
         if self._process is None:
             return None
-        self._process.terminate()
-        exit_code = self._process.returncode
+        proc = self._process
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        exit_code = proc.returncode
         self._process = None
         return exit_code
+
+    async def restart(self) -> None:
+        """Terminate any existing GForth process and start a fresh one."""
+        proc = self._process
+        self.terminate()
+        if proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=self.output_timeout)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        await self.start()
 
     async def __aenter__(self):
         await self.start()
@@ -169,32 +205,76 @@ class GForth:
         if self._process is None:
             raise ValueError("GForth process not started - first call .start() method.")
 
-        logger.info("Executing Forth code: %s", code)
-        for cmd_bytes in code.encode().splitlines():
-            successful = await self._exec_code_line(cmd_bytes.decode(), print_func)
-            exit_code = self._process.returncode
-            if exit_code is not None:
-                print_func(f"GForth process exited with code {exit_code}.", 'stderr')
-                sys.exit(exit_code)
-            if not successful:
-                return None
-        
-        # get Forth stack contents
-        stack_output = ''
-        def print_stack(text: str, stream: Literal['stdout', 'stderr']):
-            if stream == 'stdout':
-                nonlocal stack_output
-                stack_output += text
-            else:    
-                print_func(text, 'stderr')
+        if self._process.returncode is not None:
+            logger.info("GForth process exited earlier (code=%s); restarting.", self._process.returncode)
+            await self.restart()
 
-        successful = await self._exec_code_line('.s', print_stack)
-        return stack_output.lstrip() + ' ok' if successful and stack_output else None
-        
+        logger.info("Executing Forth code: %s", code)
+        retried = False
+        try:
+            for idx, cmd_bytes in enumerate(code.encode().splitlines()):
+                cmd = cmd_bytes.decode()
+                try:
+                    successful = await self._exec_code_line(cmd, print_func)
+                except (BrokenPipeError, ConnectionResetError, EOFError):
+                    if idx == 0 and not retried:
+                        retried = True
+                        logger.warning("GForth pipe closed before command echoed; restarting once.")
+                        await self.restart()
+                        successful = await self._exec_code_line(cmd, print_func)
+                    else:
+                        raise
+                except ValueError as exc:
+                    # After an interrupt/signal, GForth may have died with EOF before echoing.
+                    if idx == 0 and not retried and (
+                        self._process.returncode is not None or str(exc).endswith("got: ")
+                    ):
+                        retried = True
+                        logger.warning("GForth echo mismatch (%s); restarting once.", exc)
+                        await self.restart()
+                        successful = await self._exec_code_line(cmd, print_func)
+                    else:
+                        raise
+                exit_code = self._process.returncode
+                if exit_code is not None:
+                    print_func(f"GForth process exited with code {exit_code}.", 'stderr')
+                    sys.exit(exit_code)
+                if not successful:
+                    return None
+
+            # get Forth stack contents
+            stack_output = ''
+            def print_stack(text: str, stream: Literal['stdout', 'stderr']):
+                if stream == 'stdout':
+                    nonlocal stack_output
+                    stack_output += text
+                else:
+                    print_func(text, 'stderr')
+
+            successful = await self._exec_code_line('.s', print_stack)
+            return stack_output.lstrip() + ' ok' if successful and stack_output else None
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            await self.interrupt()
+            raise
+
     async def interrupt(self) -> str:
-        """Sends Ctrl+C to GForth process, and returns its error message."""
-        self._process.send_signal(signal.SIGINT)
-        return ''.join([chunk.decode() async for chunk in read_chunks(self._process.stderr, self.chunk_size, timeout=self.output_timeout)])
+        """Sends Ctrl+C to GForth process, drains output, and restarts if it exited."""
+        if self._process is None or self._process.returncode is not None:
+            return ""
+        if os.name == 'nt':
+            await self.restart()
+            return ""
+        try:
+            self._process.send_signal(signal.SIGINT)
+        except ProcessLookupError:
+            await self.restart()
+            return ""
+        stderr = ''.join([chunk.decode(errors='replace') async for chunk in read_chunks(self._process.stderr, self.chunk_size, timeout=self.output_timeout)])
+        # Drain any buffered stdout left behind by the interrupted command so the next echo stays aligned.
+        _ = [chunk async for chunk in read_chunks(self._process.stdout, self.chunk_size, timeout=self.output_timeout)]
+        if self._process.returncode is not None:
+            await self.restart()
+        return stderr
 
 #class IForth(IPythonKernel):  
 class IForth(Kernel):
@@ -234,7 +314,16 @@ class IForth(Kernel):
     ) -> dict[str, Any]:
         """Execute Forth code."""
         logger.info("do_execute (silent=%s): %s", silent, code)
-        stack_output = await self.gforth.exec(code, self.answer_text)    # of the form: <2> 1 2  ok  (we should parse, <0> means no stack, so shouldn't respond)
+        try:
+            stack_output = await self.gforth.exec(code, self.answer_text)    # of the form: <2> 1 2  ok  (we should parse, <0> means no stack, so shouldn't respond)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            return {
+                'status': 'error',
+                'execution_count': self.execution_count,
+                'ename': 'KeyboardInterrupt',
+                'evalue': 'Interrupted',
+                'traceback': [],
+            }
         if stack_output is not None:
             self.answer_expression_value(stack_output)
         return {
